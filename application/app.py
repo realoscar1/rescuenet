@@ -69,12 +69,13 @@ if __name__ == '__main__':
     parser.add_argument('--peer', required=True)
     parser.add_argument('--db')
     parser.add_argument('--simulate', action='store_true')
+    parser.add_argument('--radio-port', default='auto', help='USB serial port, auto (one detected port), or off')
     parser.add_argument('--radio-dir', default='runtime/radio')
     parser.add_argument('--preview', action='store_true', help='Local simulator without external dependencies')
     args = parser.parse_args()
     if args.preview and (not args.simulate or args.host != '127.0.0.1'):
         parser.error('Preview is only for local simulation on 127.0.0.1')
-    node = Node(args.zone,args.peer,args.db or f'runtime/zone_{args.zone}.db',args.simulate,args.radio_dir)
+    node = Node(args.zone,args.peer,args.db or f'runtime/zone_{args.zone}.db',args.simulate,args.radio_dir,radio_port=args.radio_port)
     node.start()
     print(f'RescueNet Zone {args.zone}: http://{args.host}:{args.port}',flush=True)
     try:

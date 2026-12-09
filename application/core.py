@@ -1,4 +1,4 @@
-"""RescueNet: storage, heartbeats, delivery and simulated LoRa transport."""
+"""RescueNet: storage, heartbeats, delivery and LoRa transport."""
 import json
 import sqlite3
 import time
@@ -6,6 +6,7 @@ import threading
 import uuid
 from pathlib import Path
 from urllib.request import Request, urlopen
+from lora import SerialRadio, ACK_TIMEOUT
 
 MAX_BYTES = 120
 MAX_ATTEMPTS = 3
@@ -19,7 +20,7 @@ def http_json(url, payload=None):
 
 
 class Node:
-    def __init__(self, zone, peer, db, simulation=False, radio_dir=None):
+    def __init__(self, zone, peer, db, simulation=False, radio_dir=None, radio_port="auto", radio=None):
         self.zone = zone
         self.other = 'B' if zone == 'A' else 'A'
         self.peer = peer.rstrip('/')
@@ -31,6 +32,7 @@ class Node:
             self.radio_dir.mkdir(parents=True, exist_ok=True)
         self.mesh_enabled = True
         self.radio_enabled = simulation
+        self.radio = None if simulation else (radio if radio is not None else SerialRadio(zone, radio_port))
         self.mode = 'CHECKING'
         self.failures = self.successes = 0
         self.rtt = None
@@ -65,15 +67,17 @@ class Node:
         self.stop_event.set()
         if hasattr(self, 'thread'):
             self.thread.join(timeout=5)
+        if self.radio is not None:
+            self.radio.close()
 
     def worker(self):
         next_heartbeat = 0
         while not self.stop_event.is_set():
             try:
+                self.read_radio()
                 if time.monotonic() >= next_heartbeat:
                     self.heartbeat()
                     next_heartbeat = time.monotonic() + 2
-                self.read_radio()
                 self.process_queue()
             except Exception as exc:
                 self.log(f'Erro de processamento: {exc}')
@@ -108,6 +112,8 @@ class Node:
                 self.mode = 'LORA' if self.radio_enabled else 'OFFLINE'
             if self.mode != old:
                 self.log(f'Modo: {old} → {self.mode}')
+                if self.mode == 'MESH' and self.radio is not None:
+                    self.radio.data_queue.clear()  # Do not keep sending DATA via LoRa after recovery.
                 # A different path becomes available: retry the retained backlog.
                 if self.mode in ('MESH', 'LORA'):
                     with self.connect() as conn:
@@ -153,6 +159,8 @@ class Node:
         with self.connect() as conn:
             result = conn.execute("UPDATE messages SET status='delivered',transport=?,delivered=? WHERE id=? AND source=? AND status!='delivered'", (transport,time.time(),mid,self.zone))
         if result.rowcount:
+            if self.radio is not None:
+                self.radio.cancel_message(mid)
             self.log(f'ACK {mid[:8]} confirmado por {transport}.')
 
     def process_queue(self):
@@ -162,6 +170,9 @@ class Node:
                 return
             if mode == 'MESH' and not self.mesh_enabled or mode == 'LORA' and not self.radio_enabled:
                 return
+        if mode == 'LORA' and self.radio is not None and not self.radio.can_queue:
+            return  # Do not count attempts while serial fragments are still queued.
+        retry_delay = (ACK_TIMEOUT + (7 if self.zone == 'B' else 0)) if mode == 'LORA' and self.radio is not None else 4
         with self.connect() as conn:
             msg = conn.execute("SELECT * FROM messages WHERE source=? AND status IN ('pending','sending') AND next_try<=? ORDER BY CASE priority WHEN 'sos' THEN 0 ELSE 1 END, created LIMIT 1", (self.zone,time.time())).fetchone()
             if not msg:
@@ -169,7 +180,7 @@ class Node:
             if msg['attempts'] >= MAX_ATTEMPTS:
                 conn.execute("UPDATE messages SET status='queued' WHERE id=?", (msg['id'],))
                 return
-            conn.execute("UPDATE messages SET status='sending',attempts=attempts+1,next_try=?,transport=? WHERE id=?",(time.time()+4,mode,msg['id']))
+            conn.execute("UPDATE messages SET status='sending',attempts=attempts+1,next_try=?,transport=? WHERE id=?",(time.time()+retry_delay,mode,msg['id']))
         packet = {key:msg[key] for key in ('id','source','destination','body','priority','created')}
         try:
             if mode == 'MESH':
@@ -182,7 +193,13 @@ class Node:
             pass  # The message remains persistent and is retried up to the configured limit.
 
     def radio_send(self, frame):
-        if not self.simulation or not self.radio_enabled:
+        if not self.radio_enabled:
+            raise OSError('Rádio indisponível')
+        if self.radio is not None:
+            if frame['type'] == 'message':
+                self.radio.queue_message(frame['payload'])
+            elif frame['type'] == 'ack':
+                self.radio.queue_ack(frame['payload']['ack'])
             return
         target = self.radio_dir / f'{self.other}-{uuid.uuid4().hex}.json'
         temp = target.with_suffix('.tmp')
@@ -190,7 +207,22 @@ class Node:
         temp.replace(target)
 
     def read_radio(self):
-        if not self.simulation:
+        if self.radio is not None:
+            frames = self.radio.poll()
+            with self.lock:
+                connected = self.radio.connected
+                if connected != self.radio_enabled:
+                    self.radio_enabled = connected
+                    self.log('LoRa: porta USB disponível.' if connected else 'LoRa: porta USB indisponível.')
+            for frame in frames:
+                try:
+                    if frame['type'] == 'message':
+                        ack = self.receive(frame['payload'], 'LORA')
+                        self.radio.queue_ack(ack['ack'])
+                    elif frame['type'] == 'ack' and frame['payload'].get('zone') == self.other:
+                        self.acknowledge(frame['payload']['ack'], 'LORA')
+                except (ValueError, KeyError, TypeError) as exc:
+                    self.log(f'RCP: {exc}')
             return
         for path in self.radio_dir.glob(f'{self.zone}-*.json'):
             try:
@@ -228,7 +260,8 @@ class Node:
             counts = {row['status']:row['n'] for row in conn.execute('SELECT status,COUNT(*) n FROM messages GROUP BY status')}
             return dict(zone=self.zone, other=self.other, simulation=self.simulation, mode=self.mode,
                         mesh_enabled=self.mesh_enabled, radio_enabled=self.radio_enabled, failures=self.failures,
-                        successes=self.successes, rtt=self.rtt, messages=messages,events=events,counts=counts)
+                        successes=self.successes, rtt=self.rtt, messages=messages,events=events,counts=counts,
+                        radio=self.radio.status() if self.radio is not None else None)
 
     def dispatch(self, method, path, data=None):
         """Shared HTTP API, used by Flask and the dependency-free local preview."""
